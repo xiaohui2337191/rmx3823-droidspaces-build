@@ -11,7 +11,6 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -300,6 +299,11 @@ jobs:
           ENV
           source build-env.sh
           echo '-android13-8-o-droidspaces-fb885e8c' > "$src/.scmversion"
+          for tree in common msm-kernel; do
+            sed -i 's/^CONFIG_LTO_CLANG_FULL=y$/CONFIG_LTO_CLANG_THIN=y/' "src/kernel_platform/$tree/arch/arm64/configs/gki_defconfig"
+          done
+          sed -i '/^ifdef CONFIG_LTO_CLANG_THIN$/a KBUILD_LDFLAGS += --thinlto-jobs=2 --threads=2' "$src/Makefile"
+          grep -Fx 'KBUILD_LDFLAGS += --thinlto-jobs=2 --threads=2' "$src/Makefile"
           git -C "$src" ls-files -z | (cd "$src" && xargs -0 -r touch -ch -d '2026-01-20 10:20:54 UTC' --)
           kmake gki_defconfig
           kmake savedefconfig
@@ -312,7 +316,7 @@ jobs:
             expected="$out/expected.defconfig"
           fi
           diff -u "$expected" "$out/defconfig"
-          for opt in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS DEVTMPFS MODVERSIONS CFI_CLANG LTO_CLANG_FULL; do
+          for opt in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS DEVTMPFS MODVERSIONS CFI_CLANG LTO_CLANG_THIN; do
             grep -qx "CONFIG_${opt}=y" "$out/.config" || { echo "::error::Missing CONFIG_$opt"; exit 1; }
           done
           cp "$out/.config" checked.config
@@ -327,7 +331,6 @@ jobs:
           path: out
           key: ${{ steps.config.outputs.key }}
       - name: Compile ARM64 objects before linking
-        timeout-minutes: 24
         run: |
           set -euo pipefail
           source build-env.sh
@@ -343,14 +346,29 @@ jobs:
         with:
           path: out
           key: ${{ steps.config.outputs.key }}
-      - name: Full LTO link and generate Image
-        timeout-minutes: 25
+      - name: ThinLTO link with two workers and generate Image
         run: |
           set -euo pipefail
           source build-env.sh
           (while :; do date -u; free -h; ps -C ld.lld -o comm,etime,%cpu,rss || :; sleep 30; done) & monitor=$!
           trap 'kill "$monitor" 2>/dev/null || :' EXIT
           kmake Image
+      - name: Save linked kernel before validation and packaging (not flashable)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linked-kernel-NOT-FLASHABLE
+          path: |
+            out/arch/arm64/boot/Image
+            out/.config
+            out/vmlinux.symvers
+            out/include/config/kernel.release
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify linked Image and embedded configuration
+        run: |
+          set -euo pipefail
+          source build-env.sh
           test -s "$out/vmlinux.symvers"
           test -s "$out/vmlinux"
           install -m 644 "$out/arch/arm64/boot/Image" stage/Image
@@ -391,7 +409,7 @@ jobs:
               cfg=data.decompress(image[begin:])
               check(data.eof and data.unused_data.startswith(b'IKCFG_ED') and cfg==(out/'.config').read_bytes(),'IKCONFIG differs')
               lines=set(cfg.decode().splitlines())
-              for key in 'ARM64 ARM64_4K_PAGES IKCONFIG ANDROID_KABI_RESERVE SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS NAMESPACES DEVTMPFS SECCOMP SECCOMP_FILTER CGROUPS NET_NS VETH BRIDGE NETFILTER_XT_MATCH_ADDRTYPE IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN MODVERSIONS MODULE_SIG MODULE_SIG_PROTECT CFI_CLANG LTO_CLANG_FULL'.split():
+              for key in 'ARM64 ARM64_4K_PAGES IKCONFIG ANDROID_KABI_RESERVE SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS NAMESPACES DEVTMPFS SECCOMP SECCOMP_FILTER CGROUPS NET_NS VETH BRIDGE NETFILTER_XT_MATCH_ADDRTYPE IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN MODVERSIONS MODULE_SIG MODULE_SIG_PROTECT CFI_CLANG LTO_CLANG_THIN'.split():
                   check('CONFIG_'+key+'=y' in lines, 'missing '+key)
               for key in ['CGROUP_PIDS','CFS_BANDWIDTH','DEVTMPFS_MOUNT','USER_NS']:
                   check('# CONFIG_'+key+' is not set' in lines, 'unexpected '+key)
@@ -613,18 +631,6 @@ jobs:
           python3 roundtrip.py stage
           python3 audit.py pack
           sha256sum dist/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Salvage non-installable build inputs on post-link failures only
-        if: failure() && hashFiles('stage/Image') != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: DEBUG-ONLY-NOT-FLASHABLE
-          path: |
-            stage/Image
-            out/.config
-            out/vmlinux.symvers
-            out/include/config/kernel.release
-          include-hidden-files: true
-          retention-days: 1
       - name: Upload the AK3 ZIP directly without an outer ZIP
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
