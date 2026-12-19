@@ -1,0 +1,335 @@
+# RMX3823 only. Input pinned to the verified linked kernel, not a new build.
+name: RMX3823 - package verified ThinLTO Image on ARM64
+"on":
+  workflow_dispatch:
+permissions:
+  actions: read
+concurrency:
+  group: rmx3823-package-50461959320
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Recover the verified Image from build 50461959320 without rebuilding
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          uname -m; test "$(uname -m)" = aarch64
+          mkdir -p stage/META-INF/com/google/android stage/tools out
+          curl --proto '=https' -fsSL --retry 2 --connect-timeout 12 --max-time 60 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/17299714859/zip" -o linked.zip
+          echo '8c93b5453f2816c9fdddaf9e35c8d8989eb273dcbe85353dd73fd90cc00a322a  linked.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import zipfile, pathlib
+          with zipfile.ZipFile('linked.zip') as z:
+              for f in ('arch/arm64/boot/Image', '.config', 'vmlinux.symvers', 'include/config/kernel.release'):
+                  dst=pathlib.Path('out', f)
+                  dst.parent.mkdir(exist_ok=True,parents=True)
+                  dst.write_bytes(z.read(f))
+          PY
+          install -m 644 out/arch/arm64/boot/Image stage/Image
+          echo 'c81b588d12a2aee8f96e6c9331cd9b7a037d2322119483cc53c3245f32ff3468  stage/Image' | sha256sum -c -
+      - name: Load the exact OEM symbol baselines for the two pinned trees
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          fetch_abi() {
+            local dst="src/kernel_platform/$1/android/abi_gki_aarch64.xml"
+            mkdir -p "$(dirname "$dst")"
+            curl --proto '=https' -fsSL --retry 2 --connect-timeout 10 --max-time 40 \
+              "https://raw.githubusercontent.com/realme-kernel-opensource/realme_GT5_GT5240W-AndroidB-$2-source/$3/android/abi_gki_aarch64.xml" -o "$dst"
+            test "$(git hash-object "$dst")" = "$4"
+          }
+          fetch_abi common common fb885e8cf3ab0297bf7cdda4368b165c33a3dede 4bd7ba41014fcc231a5f919696b97863b3cd90c2 & first=$!
+          fetch_abi msm-kernel kernel 9395985b64759027d5519234eb161206132dd63b 96905e06e39c4d9aa88533d69dc00a9152bd5af1
+          wait "$first"
+      - name: Check ARM64 header, embedded options and all 8432 OEM vmlinux CRCs
+        run: |
+          set -euo pipefail
+          cat > audit.py <<'PY'
+          import hashlib, re, struct, sys, zlib, zipfile
+          from pathlib import Path
+
+          root=Path.cwd()
+          out=root/'out'
+          dist=root/'dist'
+          stage=root/'stage'
+          name='AnyKernel3_RMX3823_5.15.180_Droidspaces.zip'
+          def check(ok,msg):
+              if not ok: raise SystemExit(msg)
+
+          def kmi(tree):
+              xml=(root/'src/kernel_platform'/tree/'android/abi_gki_aarch64.xml').read_text().split('</abi-corpus>',1)[0]
+              check("path='vmlinux'" in xml,'wrong XML corpus')
+              ref={s:int(v,16) for s,v in re.findall(r"<elf-symbol name='([^']+)'[^>]+crc='(0x[0-9a-fA-F]+)'",xml)}
+              check(len(ref)==8432,'unexpected symbol baseline')
+              return ref
+
+          def audit():
+              image=(stage/'Image').read_bytes()
+              check(len(image)>12*1024**2 and image[56:60]==b'ARM\x64','not a full arm64 Image')
+              length,flags=struct.unpack_from('<QQ',image,16)
+              check(length>=len(image) and (flags&7)==2,'unexpected arm64 size or page flags')
+              release=(out/'include/config/kernel.release').read_text().strip()
+              check(release.startswith('5.15.180-android13-8-o-') and b'Linux version '+release.encode()+b' ' in image,'wrong release')
+              begin=image.index(b'IKCFG_ST\x1f\x8b\x08')+8
+              data=zlib.decompressobj(31)
+              cfg=data.decompress(image[begin:])
+              check(data.eof and data.unused_data.startswith(b'IKCFG_ED') and cfg==(out/'.config').read_bytes(),'IKCONFIG differs')
+              lines=set(cfg.decode().splitlines())
+              for key in 'ARM64 ARM64_4K_PAGES IKCONFIG ANDROID_KABI_RESERVE SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS NAMESPACES DEVTMPFS SECCOMP SECCOMP_FILTER CGROUPS NET_NS VETH BRIDGE NETFILTER_XT_MATCH_ADDRTYPE IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN MODVERSIONS MODULE_SIG MODULE_SIG_PROTECT CFI_CLANG LTO_CLANG_THIN'.split():
+                  check('CONFIG_'+key+'=y' in lines, 'missing '+key)
+              for key in ['CGROUP_PIDS','CFS_BANDWIDTH','DEVTMPFS_MOUNT','USER_NS']:
+                  check('# CONFIG_'+key+' is not set' in lines, 'unexpected '+key)
+              reference=kmi('common')
+              check(reference==kmi('msm-kernel'),'OEM KMI baselines differ')
+              current={}
+              for line in (out/'vmlinux.symvers').read_text().splitlines():
+                  crc,symbol,module,*_=line.split()
+                  if module=='vmlinux':current[symbol]=int(crc,16)
+              missing=sorted(reference.keys()-current.keys())
+              changed=sorted(k for k in reference.keys()&current.keys() if current[k]!=reference[k])
+              print('Reference:',len(reference),'built:',len(current),'missing:',len(missing),missing[:50],'changed:',len(changed),changed[:50])
+              check(not changed and not missing,'KMI validation failed: no flashable artifact will be published')
+              sha=hashlib.sha256(image).hexdigest()
+              (stage/'payload.sha256').write_text(sha+'  Image\n')
+              print(release, len(image),'bytes; Image SHA256:',sha)
+
+          def package():
+              files={'Image','LICENSE','anykernel.sh','payload.sha256','tools/busybox','tools/magiskboot',
+                     'tools/ak3-core.sh','tools/check-repack.sh','META-INF/com/google/android/update-binary',
+                     'META-INF/com/google/android/updater-script'}
+              check({p.relative_to(stage).as_posix() for p in stage.rglob('*') if p.is_file()}==files,'wrong ZIP inputs')
+              dist.mkdir(exist_ok=True)
+              dest=dist/name
+              with zipfile.ZipFile(dest,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+                  for p in sorted(files):z.write(stage/p,p)
+              with zipfile.ZipFile(dest) as z:
+                  check(set(z.namelist())==files and z.testzip() is None, 'bad archive')
+                  for p in files:check(z.read(p)==(stage/p).read_bytes(),'archive mismatch: '+p)
+                  for p in ('tools/busybox','tools/magiskboot','META-INF/com/google/android/update-binary'):
+                      check((z.getinfo(p).external_attr>>16)&0o111,'not executable: '+p)
+              print(hashlib.sha256(dest.read_bytes()).hexdigest(),name)
+
+          if __name__=='__main__':
+              audit()
+              if sys.argv[1:]==['pack']:package()
+          PY
+          python3 audit.py
+      - name: Prepare AnyKernel3 and verified arm64-tools for ReKernelFlasher
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          fetch() {
+            curl --proto '=https' -fsSL --retry 2 --retry-all-errors --connect-timeout 10 --max-time 25 \
+              "https://raw.githubusercontent.com/osm0sis/AnyKernel3/$1/$2" -o "stage/$3"
+          }
+          ak=41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+          arm=cc7d2cee9b1b4298f6ab8666eb4486dea342748c
+          for f in LICENSE META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script tools/ak3-core.sh; do
+            fetch "$ak" "$f" "$f"
+          done
+          for f in busybox magiskboot; do fetch "$arm" "$f" "tools/$f"; done
+          sha256sum -c - <<'HASHES'
+          df6f65da47d459fdf2a2ef0eadb34f37d838befc91352b64a84f35507bea95cd  stage/LICENSE
+          cf3ebe7183d5e3f25e9215cde7ef9dd956e836232a70f2a671891ab4889c7e7d  stage/META-INF/com/google/android/update-binary
+          32973f7f95a7ca60e4be7b740f05d5faa394c7a9cddea23fd3cf636cabb43711  stage/META-INF/com/google/android/updater-script
+          0544478d92865e2f16aab00676de475af8bbbb0abecea738716f4aea3f484c9b  stage/tools/ak3-core.sh
+          c629fce4b0dd3ba9775f851d0941e74582115f423258d3a79800f2bd11d30f5c  stage/tools/busybox
+          97e9ec75731103d31c9e1effca7a50c6444309ce8f78c2ec27e9fe721da4bb54  stage/tools/magiskboot
+          HASHES
+          cat > stage/anykernel.sh <<'INSTALL'
+          ### AnyKernel3 - RMX3823 only. See LICENSE for the upstream notices.
+          properties() { '
+          kernel.string=realme GT5 240W RMX3823 | Android 16 | OKI 5.15.180 | Droidspaces
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=RMX3823
+          device.name2=RE5C33
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          # ReKernelFlasher reads lowercase block for the preview, AK3 uses BLOCK.
+          block=boot;
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          SLOT_SELECT=active;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=0;
+          NO_VBMETA_PARTITION_PATCH=1;
+          NO_MAGISK_CHECK=1;
+          boot_attributes() { :; }
+          . tools/ak3-core.sh || exit 1
+
+          # Product codenames differ across Oplus builds. Check the exact model here
+          # instead of relying on the generic, codename-only AK3 preflight.
+          model=$(getprop ro.product.model)
+          case "$model" in
+            RMX3823) ;;
+            RMX*) abort "Wrong model: $model. Only RMX3823 is supported." ;;
+            *) [ "$(getprop ro.product.vendor.model)" = RMX3823 ] || abort 'Cannot verify RMX3823.' ;;
+          esac
+          [ "$(getprop ro.board.platform)" = kalama ] || abort 'Expected SM8550 / kalama.'
+          [ "$(getprop ro.build.version.release)" = 16 ] || abort 'Requires Android 16.'
+          [ "$(uname -m)" = aarch64 ] || abort 'Requires ARM64.'
+          case "$(uname -r)" in 5.15.180-android13-8-o-*) ;; *) abort 'Wrong live kernel: expected 5.15.180-android13-8-o-*.' ;; esac
+          case "$(getprop ro.boot.flash.locked):$(getprop ro.boot.vbmeta.device_state)" in
+            0:unlocked|0:|:unlocked) ;; *) abort 'Cannot confirm unlocked bootloader.' ;;
+          esac
+          case "$SLOT:$BLOCK" in _a:/dev/block/*/by-name/boot_a|_b:/dev/block/*/by-name/boot_b|_a:/dev/block/by-name/boot_a|_b:/dev/block/by-name/boot_b) ;;
+            *) abort 'Unexpected boot partition or slot.' ;;
+          esac
+          real_slot=$(sed -n 's/^androidboot\.slot_suffix[[:space:]]*=[[:space:]]*"*\(_[ab]\)"*$/\1/p' /proc/bootconfig 2>/dev/null)
+          [ -z "$real_slot" ] || [ "$real_slot" = "$SLOT" ] || abort 'Use the active slot only.'
+          [ -b "$BLOCK" ] || abort 'Not a block device.'
+          bytes=$(blockdev --getsize64 "$BLOCK") || abort 'Cannot measure boot partition.'
+          case "$bytes" in ''|*[!0-9]*) abort 'Invalid partition size.' ;; esac
+          [ "$bytes" -ge 33554432 ] && [ "$bytes" -le 536870912 ] || abort 'Unexpected boot partition size.'
+          sha256sum -c payload.sha256 || abort 'Payload verification failed.'
+          ui_print 'RMX3823: replacing only the kernel in the selected boot image.'
+          split_boot
+          [ "$(wc -c < "$BOOTIMG")" -eq "$bytes" ] || abort 'Short boot read.'
+          . tools/check-repack.sh
+          verify_repack || abort 'Original boot or dry-run repack is incompatible; nothing written.'
+          cmp -s -n "$bytes" "$BOOTIMG" "$BLOCK" || abort 'Boot changed during preflight.'
+          ui_print "Verified boot v4. Writing $BLOCK ..."
+          # Do not erase the partition first. Only write a verified, size-matched image.
+          dd if="$AKHOME/boot-new.img" of="$BLOCK" bs=1048576 conv=notrunc,fsync || abort 'Boot write failed. Restore backup before reboot.'
+          cmp -s -n "$bytes" "$AKHOME/boot-new.img" "$BLOCK" || abort 'Readback failed. Restore backup before reboot.'
+          ui_print 'Boot readback verified. No other partitions changed.'
+          INSTALL
+          cat > stage/tools/check-repack.sh <<'REPACK'
+          # File-only preflight shared by the installer and the offline test.
+          verify_repack() (
+            set -e
+            cd "$SPLITIMG" || exit 1
+            grep -Eq '^HEADER_VER[[:space:]]+\[4\]' infotmp || exit 1
+            grep -Eq '^PAGESIZE[[:space:]]+\[4096\]' infotmp || exit 1
+            [ -s kernel ] && [ -f header ] || exit 1
+            strings kernel | grep -Eq 'Linux version 5\.15\.180-android13-8-o-' || exit 1
+            oldfmt=$(grep '^KERNEL_FMT' infotmp) || exit 1
+            cp -f "$AKHOME/Image" kernel || exit 1
+            export PATCHVBMETAFLAG=false
+            magiskboot repack "$BOOTIMG" "$AKHOME/boot-new.img" || exit 1
+            new=$AKHOME/boot-new.img
+            size=$(wc -c < "$new") || exit 1
+            [ "$size" -gt 4096 ] && [ "$size" -le "$bytes" ] || exit 1
+            if [ "$size" -lt "$bytes" ]; then
+              # Never move or discard the original signed-image footer by padding.
+              footer=$(tail -c 64 "$BOOTIMG" | head -c 4 | od -An -tx1 | tr -d ' \n')
+              [ "$footer" != 41564266 ] || exit 1
+              truncate -s "$bytes" "$new" || exit 1
+            fi
+            [ "$(wc -c < "$new")" -eq "$bytes" ] || exit 1
+            mkdir "$AKHOME/recheck" || exit 1
+            cd "$AKHOME/recheck" || exit 1
+            magiskboot unpack -h "$new" > details 2>&1 || exit 1
+            grep -Eq '^HEADER_VER[[:space:]]+\[4\]' details || exit 1
+            [ "$(grep '^KERNEL_FMT' details)" = "$oldfmt" ] || exit 1
+            cmp -s kernel "$AKHOME/Image" || exit 1
+            for item in header ramdisk.cpio kernel_dtb dtb extra second recovery_dtbo; do
+              if [ -e "$item" ] || [ -e "$SPLITIMG/$item" ]; then
+                cmp -s "$item" "$SPLITIMG/$item" || exit 1
+              fi
+            done
+            exit 0
+          )
+          REPACK
+          chmod 755 stage/tools/* stage/anykernel.sh stage/META-INF/com/google/android/update-binary
+      - name: Prepare file-only test on native ARM64 (no QEMU, no partitions)
+        run: |
+          set -euo pipefail
+          cat > roundtrip.py <<'PY'
+          """Exercise only the file-level repacker. Never execute the installer or access a block device."""
+          import gzip, os, platform, shutil, struct, subprocess, sys, tempfile
+          from pathlib import Path
+
+          kit = Path(sys.argv[1]).resolve()
+          assert platform.machine() == 'aarch64'
+          emu = []
+          mb = emu + [str(kit/'tools/magiskboot')]
+          bb = emu + [str(kit/'tools/busybox')]
+          for script in ('anykernel.sh', 'tools/check-repack.sh', 'tools/ak3-core.sh',
+                         'META-INF/com/google/android/update-binary'):
+              print('syntax:',script,flush=True)
+              subprocess.run(bb + ['ash','-n',str(kit/script)],check=True)
+
+          def case(fmt, wrong=False):
+              print('boot v4:',fmt,'wrong-version:',wrong,flush=True)
+              with tempfile.TemporaryDirectory() as d:
+                  root = Path(d)
+                  split = root/'split_img'
+                  split.mkdir()
+                  (root/'Image').symlink_to(kit/'Image')
+                  old = bytearray(2**20)
+                  old[56:60] = b'ARM\x64'
+                  struct.pack_into('<QQ',old,16,len(old),10)
+                  banner = b'Linux version ' + (b'6.1.0-wrong' if wrong else b'5.15.180-android13-8-o-orig') + b' (mock) #1\0'
+                  old[4096:4096+len(banner)] = banner
+                  (root/'old').write_bytes(old)
+                  if fmt != 'raw':
+                      subprocess.run(mb+['compress='+fmt,'old','compressed'],cwd=root,check=True)
+                      old=(root/'compressed').read_bytes()
+                  rd = gzip.compress(b'070701'+bytes(1024)) if fmt=='gzip' else b''
+                  header=bytearray(4096)
+                  struct.pack_into('<8sIIII4II',header,0,b'ANDROID!',len(old),len(rd),0,1584,0,0,0,0,4)
+                  header[44:54]=b'boot_test\0'
+                  size=96*1024*1024
+                  with (root/'boot.img').open('xb') as f:
+                      f.write(header); f.write(old); f.write(bytes(-len(old)%4096)); f.write(rd); f.truncate(size)
+                  with (split/'infotmp').open('xb') as log:
+                      subprocess.run(mb+['unpack','-h','../boot.img'],cwd=split,stdout=log,stderr=subprocess.STDOUT,check=True)
+                  env=dict(os.environ,AKHOME=d,SPLITIMG=str(split),BOOTIMG=str(root/'boot.img'),bytes=str(size),MB=mb[-1])
+                  shim='magiskboot() { '+('qemu-aarch64 ' if emu else '')+'"$MB" "$@"; }; '
+                  cmd=shim+'. "$1"; verify_repack'
+                  r=subprocess.run(bb+['ash','-xc',cmd,'offline',str(kit/'tools/check-repack.sh')],cwd=root,env=env)
+                  if wrong:
+                      if r.returncode == 0 or (root/'boot-new.img').exists(): raise SystemExit('wrong KMI accepted')
+                  else:
+                      r.check_returncode()
+                      if (root/'recheck/kernel').read_bytes()!=(kit/'Image').read_bytes():raise SystemExit('payload changed')
+                  print('PASS:',fmt,'wrong-version rejection' if wrong else 'v4 file-only round trip',flush=True)
+
+          fmt=sys.argv[2]
+          case('raw' if fmt=='reject' else fmt,fmt=='reject')
+          PY
+      - name: Boot v4 repack check - reject
+        timeout-minutes: 2
+        run: timeout -k 5s 75s python3 -u roundtrip.py stage reject
+      - name: Boot v4 repack check - raw
+        timeout-minutes: 2
+        run: timeout -k 5s 75s python3 -u roundtrip.py stage raw
+      - name: Boot v4 repack check - gzip
+        timeout-minutes: 2
+        run: timeout -k 5s 75s python3 -u roundtrip.py stage gzip
+      - name: Boot v4 repack check - lz4_legacy
+        timeout-minutes: 2
+        run: timeout -k 5s 75s python3 -u roundtrip.py stage lz4_legacy
+      - name: Boot v4 repack check - lz4
+        timeout-minutes: 2
+        run: timeout -k 5s 75s python3 -u roundtrip.py stage lz4
+      - name: Package only after all offline checks pass
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          python3 -u audit.py pack
+          sha256sum dist/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload the AK3 ZIP directly without an outer ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/AnyKernel3_RMX3823_5.15.180_Droidspaces.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
