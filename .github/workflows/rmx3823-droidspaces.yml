@@ -1,0 +1,634 @@
+# Experimental, not device-tested. RMX3823 only. Kernel modifications: GPL-2.0-only.
+# Corresponding source: fetch the pinned realme trees below and apply the embedded patches.
+# SYSVIPC layout derived from https://github.com/ravindu644/Droidspaces-OSS/tree/0595f961392fe755ef0da6dacc592064d41cc3a7
+name: RMX3823 AndroidB Droidspaces AK3
+"on":
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: rmx3823-droidspaces
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools and ARM64 test emulator
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          echo "vCPU=$(nproc)"; free -h; df -h .
+          test "$(nproc)" -ge 4 && test "$(awk '/^MemTotal:/{print $2}' /proc/meminfo)" -ge 14000000 || { echo '::error::Expected the public 4-core 16 GB runner'; exit 1; }
+          # Only remove unused toolchains on the disposable GitHub VM.
+          test '${{ runner.environment }}' = github-hosted
+          for dir in /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup; do
+            if [ -d "$dir" ] && [ "$(realpath -e "$dir")" = "$dir" ]; then sudo rm -rf --one-file-system -- "${dir:?}"; fi
+          done
+          space=$(df -Pk . | awk 'NR==2{print int($4/1048576)}')
+          if [ "$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)" -lt 8388608 ]; then
+            extra=$((space-11)); if (( extra > 10 )); then extra=10; fi
+            if (( extra >= 2 )); then
+              sudo install -m 600 /dev/null /swap-rmx3823
+              sudo fallocate -l "${extra}G" /swap-rmx3823 && sudo mkswap /swap-rmx3823 && sudo swapon /swap-rmx3823 || echo '::warning::Swap expansion failed; check free -h below'
+            else echo '::warning::Insufficient free disk for extra swap'; fi
+          fi
+          free -h; df -h .
+          printf 'vCPU=%s; ' "$(nproc)"; awk '/^(MemTotal|SwapTotal):/{printf "%s %.1f GiB; ",$1,$2/1048576} END{print ""}' /proc/meminfo
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential flex bison bc libssl-dev libelf-dev zlib1g-dev libdw-dev \
+            cpio rsync lz4 zstd xz-utils kmod pahole binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            curl git python3 qemu-user libncurses6 libtinfo6
+          mkdir -p stage/META-INF/com/google/android stage/tools
+      - name: Fetch only pinned realme GT5 + GT5 240W AndroidB sources
+        timeout-minutes: 9
+        run: |
+          set -euo pipefail
+          fetch_tree() {
+            local part=$1 rev=$2 tree=$3 out=$4
+            local url="https://github.com/realme-kernel-opensource/realme_GT5_GT5240W-AndroidB-${part}-source.git"
+            git init -q "$out"
+            git -C "$out" remote add origin "$url"
+            for attempt in 1 2 3; do
+              echo "Fetching $part (attempt $attempt)"
+              if timeout -k 5s 140s git -C "$out" -c http.version=HTTP/1.1 -c http.lowSpeedLimit=32768 -c http.lowSpeedTime=30 -c transfer.fsckobjects=true fetch --no-tags --depth=1 origin "$rev"; then break; fi
+            done
+            test "$(git -C "$out" rev-parse FETCH_HEAD)" = "$rev"
+            test "$(git -C "$out" rev-parse 'FETCH_HEAD^{tree}')" = "$tree"
+            git -C "$out" checkout -q --detach "$rev"
+          }
+          fetch_tree vendor 5ba36fd2819006fda7db64daf99cc632503b13b0 51901cf4c8e8a8ac19a5db4475f4d568613dc256 src
+          fetch_tree kernel 9395985b64759027d5519234eb161206132dd63b a92616bc5ac08a999986da1b007e5e4bce976509 src/kernel_platform/msm-kernel & msm=$!
+          fetch_tree common fb885e8cf3ab0297bf7cdda4368b165c33a3dede f8ae39ff12e21ce3de102e8389d0d094db6f6a58 src/kernel_platform/common
+          wait "$msm"
+          grep -Fq 'track,wired_max_power = <240000>' src/kernel_platform/qcom/proprietary/devicetree/oplus/oplus_chg/oplus-chg-23603.dtsi
+          grep -Fxq 'CLANG_VERSION=r450784e' src/kernel_platform/common/build.config.constants
+          grep -Fxq 'KMI_GENERATION=8' src/kernel_platform/common/build.config.common
+      - name: Get AOSP Clang r450784e and verify its Git tree
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          repo=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+          rev=9f759dee5cdc5f85d076c642a192f6a9232f7058
+          expected=0fa3cd27f61cc798aa9553b856ec89b36316efb6
+          tc=$PWD/aosp-clang
+          mkdir "$tc"
+          echo 'AOSP archive: 15s connect, 30s stall, 180s total. Git fallback is bounded too.'
+          if curl --proto '=https' -fL --connect-timeout 15 --speed-limit 65536 --speed-time 30 --max-time 180 \
+               -w 'Downloaded %{size_download} bytes in %{time_total}s\n' -o clang.tar.gz "$repo/+archive/$rev/clang-r450784e.tar.gz" &&
+             tar --no-same-owner -xzf clang.tar.gz -C "$tc" &&
+             git -C "$tc" init -q && git -C "$tc" -c core.autocrlf=false -c core.compression=0 add -f . &&
+             test "$(git -C "$tc" write-tree)" = "$expected"; then
+            echo 'Verified official Clang archive.'
+          else
+            echo '::warning::Archive failed; using one full shallow fetch, no lazy checkout. Limit: 150s.'
+            git init -q clang-src
+            timeout -k 5s 150s git -C clang-src -c http.version=HTTP/1.1 -c http.lowSpeedLimit=65536 -c http.lowSpeedTime=30 \
+              fetch --progress --depth=1 --no-tags "$repo" "$rev"
+            test "$(git -C clang-src rev-parse 'FETCH_HEAD:clang-r450784e')" = "$expected"
+            git -C clang-src checkout FETCH_HEAD -- clang-r450784e
+            tc=$PWD/clang-src/clang-r450784e
+          fi
+          test -x "$tc/bin/ld.lld"
+          "$tc/bin/clang" --version
+          "$tc/bin/clang" --version | grep -F '14.0.7'
+          echo "$tc/bin" >> "$GITHUB_PATH"
+      - name: Apply matching IPC layout and Droidspaces config to both trees
+        run: |
+          set -euo pipefail
+          # Adapted from Droidspaces-OSS 0595f961, nullptr-t-oss, SYSVIPC 1/2/3.
+          # Realme's task slots 4-8 must stay available to vendor modules.
+          cat > common.patch <<'COMMON_PATCH'
+          diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+          index 0fefc9c5717c4c7a9dd8ee9829126ac644235a7a..2449d120ea90d2bcbc2d429ba77fcbe12ea8a2c5 100755
+          --- a/arch/arm64/configs/gki_defconfig
+          +++ b/arch/arm64/configs/gki_defconfig
+          @@ -1,4 +1,6 @@
+           CONFIG_UAPI_HEADER_TEST=y
+          +CONFIG_SYSVIPC=y
+          +CONFIG_POSIX_MQUEUE=y
+           CONFIG_AUDIT=y
+           CONFIG_NO_HZ=y
+           CONFIG_HIGH_RES_TIMERS=y
+          @@ -33,7 +35,6 @@ CONFIG_CPUSETS=y
+           CONFIG_CGROUP_CPUACCT=y
+           CONFIG_CGROUP_BPF=y
+           CONFIG_NAMESPACES=y
+          -# CONFIG_PID_NS is not set
+           CONFIG_RT_SOFTINT_OPTIMIZATION=y
+           CONFIG_RELAY=y
+           # CONFIG_RD_BZIP2 is not set
+          @@ -190,6 +191,7 @@ CONFIG_NETFILTER_XT_TARGET_TPROXY=y
+           CONFIG_NETFILTER_XT_TARGET_TRACE=y
+           CONFIG_NETFILTER_XT_TARGET_SECMARK=y
+           CONFIG_NETFILTER_XT_TARGET_TCPMSS=y
+          +CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+           CONFIG_NETFILTER_XT_MATCH_BPF=y
+           CONFIG_NETFILTER_XT_MATCH_COMMENT=y
+           CONFIG_NETFILTER_XT_MATCH_CONNLIMIT=y
+          @@ -238,6 +240,8 @@ CONFIG_IP6_NF_FILTER=y
+           CONFIG_IP6_NF_TARGET_REJECT=y
+           CONFIG_IP6_NF_MANGLE=y
+           CONFIG_IP6_NF_RAW=y
+          +CONFIG_IP6_NF_NAT=y
+          +CONFIG_IP6_NF_TARGET_MASQUERADE=y
+           CONFIG_TIPC=y
+           CONFIG_L2TP=y
+           CONFIG_BRIDGE=y
+          @@ -300,6 +304,7 @@ CONFIG_PCIE_DW_PLAT_EP=y
+           CONFIG_PCIE_QCOM=y
+           CONFIG_PCIE_KIRIN=y
+           CONFIG_PCI_ENDPOINT=y
+          +CONFIG_DEVTMPFS=y
+           CONFIG_FW_LOADER_USER_HELPER=y
+           # CONFIG_FW_CACHE is not set
+           # CONFIG_SUN50I_DE2_BUS is not set
+          @@ -343,6 +348,7 @@ CONFIG_NETDEVICES=y
+           CONFIG_DUMMY=y
+           CONFIG_WIREGUARD=y
+           CONFIG_IFB=y
+          +CONFIG_MACVLAN=y
+           CONFIG_IPVLAN=y
+           CONFIG_MACSEC=y
+           CONFIG_TUN=y
+          diff --git a/include/linux/sched.h b/include/linux/sched.h
+          index b275cd285182750e81851bca23f1520d67fc4df2..4af34325fab33c07c86bd599655f83ff5d32ffbe 100644
+          --- a/include/linux/sched.h
+          +++ b/include/linux/sched.h
+          @@ -1073,7 +1073,7 @@ struct task_struct {
+           
+           	struct nameidata		*nameidata;
+           
+          -#ifdef CONFIG_SYSVIPC
+          +#if defined(CONFIG_SYSVIPC) && !(defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE))
+           	struct sysv_sem			sysvsem;
+           	struct sysv_shm			sysvshm;
+           #endif
+          @@ -1508,9 +1508,16 @@ struct task_struct {
+           	struct callback_head		l1d_flush_kill;
+           #endif
+           
+          +#if defined(CONFIG_SYSVIPC) && defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE)
+          +	/* Keep slots 4-8 available to the Oplus vendor modules. */
+          +	ANDROID_KABI_USE(1, struct sysv_sem sysvsem);
+          +	_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(2); ANDROID_KABI_RESERVE(3),
+          +			      struct sysv_shm sysvshm);
+          +#else
+           	ANDROID_KABI_RESERVE(1);
+           	ANDROID_KABI_RESERVE(2);
+           	ANDROID_KABI_RESERVE(3);
+          +#endif
+           	ANDROID_KABI_RESERVE(4);
+           	ANDROID_KABI_RESERVE(5);
+           	ANDROID_KABI_RESERVE(6);
+          COMMON_PATCH
+          cat > msm-kernel.patch <<'MSM_PATCH'
+          diff --git a/arch/arm64/configs/gki_defconfig b/arch/arm64/configs/gki_defconfig
+          index 1daee6e8dd5154eb7cf59aee1a79fa0cb95b49cb..8454d34e80bb7fc9fc727f781550e59335ff73ed 100644
+          --- a/arch/arm64/configs/gki_defconfig
+          +++ b/arch/arm64/configs/gki_defconfig
+          @@ -1,4 +1,6 @@
+           CONFIG_UAPI_HEADER_TEST=y
+          +CONFIG_SYSVIPC=y
+          +CONFIG_POSIX_MQUEUE=y
+           CONFIG_AUDIT=y
+           CONFIG_NO_HZ=y
+           CONFIG_HIGH_RES_TIMERS=y
+          @@ -32,7 +34,6 @@ CONFIG_CPUSETS=y
+           CONFIG_CGROUP_CPUACCT=y
+           CONFIG_CGROUP_BPF=y
+           CONFIG_NAMESPACES=y
+          -# CONFIG_PID_NS is not set
+           CONFIG_RT_SOFTINT_OPTIMIZATION=y
+           CONFIG_RELAY=y
+           # CONFIG_RD_BZIP2 is not set
+          @@ -188,6 +189,7 @@ CONFIG_NETFILTER_XT_TARGET_TPROXY=y
+           CONFIG_NETFILTER_XT_TARGET_TRACE=y
+           CONFIG_NETFILTER_XT_TARGET_SECMARK=y
+           CONFIG_NETFILTER_XT_TARGET_TCPMSS=y
+          +CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+           CONFIG_NETFILTER_XT_MATCH_BPF=y
+           CONFIG_NETFILTER_XT_MATCH_COMMENT=y
+           CONFIG_NETFILTER_XT_MATCH_CONNLIMIT=y
+          @@ -236,6 +238,8 @@ CONFIG_IP6_NF_FILTER=y
+           CONFIG_IP6_NF_TARGET_REJECT=y
+           CONFIG_IP6_NF_MANGLE=y
+           CONFIG_IP6_NF_RAW=y
+          +CONFIG_IP6_NF_NAT=y
+          +CONFIG_IP6_NF_TARGET_MASQUERADE=y
+           CONFIG_TIPC=y
+           CONFIG_L2TP=y
+           CONFIG_BRIDGE=y
+          @@ -298,6 +302,7 @@ CONFIG_PCIE_DW_PLAT_EP=y
+           CONFIG_PCIE_QCOM=y
+           CONFIG_PCIE_KIRIN=y
+           CONFIG_PCI_ENDPOINT=y
+          +CONFIG_DEVTMPFS=y
+           CONFIG_FW_LOADER_USER_HELPER=y
+           # CONFIG_FW_CACHE is not set
+           # CONFIG_SUN50I_DE2_BUS is not set
+          @@ -340,6 +345,7 @@ CONFIG_NETDEVICES=y
+           CONFIG_DUMMY=y
+           CONFIG_WIREGUARD=y
+           CONFIG_IFB=y
+          +CONFIG_MACVLAN=y
+           CONFIG_IPVLAN=y
+           CONFIG_MACSEC=y
+           CONFIG_TUN=y
+          diff --git a/include/linux/sched.h b/include/linux/sched.h
+          index b275cd285182750e81851bca23f1520d67fc4df2..4af34325fab33c07c86bd599655f83ff5d32ffbe 100644
+          --- a/include/linux/sched.h
+          +++ b/include/linux/sched.h
+          @@ -1073,7 +1073,7 @@ struct task_struct {
+           
+           	struct nameidata		*nameidata;
+           
+          -#ifdef CONFIG_SYSVIPC
+          +#if defined(CONFIG_SYSVIPC) && !(defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE))
+           	struct sysv_sem			sysvsem;
+           	struct sysv_shm			sysvshm;
+           #endif
+          @@ -1508,9 +1508,16 @@ struct task_struct {
+           	struct callback_head		l1d_flush_kill;
+           #endif
+           
+          +#if defined(CONFIG_SYSVIPC) && defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE)
+          +	/* Keep slots 4-8 available to the Oplus vendor modules. */
+          +	ANDROID_KABI_USE(1, struct sysv_sem sysvsem);
+          +	_ANDROID_KABI_REPLACE(ANDROID_KABI_RESERVE(2); ANDROID_KABI_RESERVE(3),
+          +			      struct sysv_shm sysvshm);
+          +#else
+           	ANDROID_KABI_RESERVE(1);
+           	ANDROID_KABI_RESERVE(2);
+           	ANDROID_KABI_RESERVE(3);
+          +#endif
+           	ANDROID_KABI_RESERVE(4);
+           	ANDROID_KABI_RESERVE(5);
+           	ANDROID_KABI_RESERVE(6);
+          MSM_PATCH
+          for tree in common msm-kernel; do
+            src=$PWD/src/kernel_platform/$tree
+            git -C "$src" apply --check --whitespace=error-all "$PWD/$tree.patch"
+            git -C "$src" apply --whitespace=error-all "$PWD/$tree.patch"
+            git -C "$src" diff --check
+            git -C "$src" diff --stat
+          done
+          sha256sum -c - <<'HASHES'
+          773bf5aa19f0a1ea0521a55931ea4bb59975751d48905ab883d18b986b84b848  src/kernel_platform/common/arch/arm64/configs/gki_defconfig
+          4f14ed5d57577e443165aa842d511125aa3d8ecd978c5f35c99ff34fd8603969  src/kernel_platform/msm-kernel/arch/arm64/configs/gki_defconfig
+          f6a6573d735149109632fae1407a972e393d687bb1f0ecaee957a4fe7482f0e5  src/kernel_platform/common/include/linux/sched.h
+          f6a6573d735149109632fae1407a972e393d687bb1f0ecaee957a4fe7482f0e5  src/kernel_platform/msm-kernel/include/linux/sched.h
+          HASHES
+      - name: Validate ARM64 configuration before compiling
+        id: config
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          cat > build-env.sh <<'ENV'
+          export ARCH=arm64 LLVM=1 BRANCH=android13-5.15 KMI_GENERATION=8
+          export KCFLAGS=-D__ANDROID_COMMON_KERNEL__
+          export USERLDFLAGS='--gcc-toolchain=/usr -fuse-ld=lld'
+          export KBUILD_BUILD_USER=rmx3823 KBUILD_BUILD_HOST=droidspaces
+          export KBUILD_BUILD_TIMESTAMP='Tue Jan 20 10:20:54 UTC 2026'
+          src=$PWD/src/kernel_platform/common
+          out=$PWD/out
+          jobs=$(nproc)
+          kmake() { make -C "$src" O="$out" -j"$jobs" HOSTCC=gcc HOSTCXX=g++ "$@"; }
+          ENV
+          source build-env.sh
+          echo '-android13-8-o-droidspaces-fb885e8c' > "$src/.scmversion"
+          git -C "$src" ls-files -z | (cd "$src" && xargs -0 -r touch -ch -d '2026-01-20 10:20:54 UTC' --)
+          kmake gki_defconfig
+          kmake savedefconfig
+          # On an x86 runner CC_CAN_LINK may not find the ARM64 userspace sysroot.
+          # Only the optional UAPI userspace header test may be omitted.
+          expected="$src/arch/arm64/configs/gki_defconfig"
+          if ! grep -qx CONFIG_UAPI_HEADER_TEST=y "$out/defconfig"; then
+            echo '::notice::ARM64 userspace header self-test unavailable; checking every other option.'
+            sed '/^CONFIG_UAPI_HEADER_TEST=y$/d' "$expected" > "$out/expected.defconfig"
+            expected="$out/expected.defconfig"
+          fi
+          diff -u "$expected" "$out/defconfig"
+          for opt in SYSVIPC POSIX_MQUEUE PID_NS IPC_NS DEVTMPFS MODVERSIONS CFI_CLANG LTO_CLANG_FULL; do
+            grep -qx "CONFIG_${opt}=y" "$out/.config" || { echo "::error::Missing CONFIG_$opt"; exit 1; }
+          done
+          cp "$out/.config" checked.config
+          fingerprint=$(sha256sum checked.config common.patch build-env.sh "$src/.scmversion" | sha256sum | cut -d' ' -f1)
+          echo "key=arm64-v1-fb885e8c-r450784e-$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore matching pre-link checkpoint
+        id: objects
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: out
+          key: ${{ steps.config.outputs.key }}
+      - name: Compile ARM64 objects before linking
+        timeout-minutes: 24
+        run: |
+          set -euo pipefail
+          source build-env.sh
+          cmp checked.config "$out/.config"
+          kmake descend
+          test -s "$out/kernel/built-in.a"
+          free -h; df -h .; du -sh out
+      - name: Save objects now, even if the runner later stops
+        if: steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: out
+          key: ${{ steps.config.outputs.key }}
+      - name: Full LTO link and generate Image
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          source build-env.sh
+          (while :; do date -u; free -h; ps -C ld.lld -o comm,etime,%cpu,rss || :; sleep 30; done) & monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || :' EXIT
+          kmake Image
+          test -s "$out/vmlinux.symvers"
+          test -s "$out/vmlinux"
+          install -m 644 "$out/arch/arm64/boot/Image" stage/Image
+          sh "$src/scripts/extract-ikconfig" stage/Image > embedded.config
+          cmp embedded.config "$out/.config"
+          cmp checked.config embedded.config
+      - name: Check ARM64 header, embedded options and all 8432 OEM vmlinux CRCs
+        run: |
+          set -euo pipefail
+          cat > audit.py <<'PY'
+          import hashlib, re, struct, sys, zlib, zipfile
+          from pathlib import Path
+
+          root=Path.cwd()
+          out=root/'out'
+          dist=root/'dist'
+          stage=root/'stage'
+          name='AnyKernel3_RMX3823_5.15.180_Droidspaces.zip'
+          def check(ok,msg):
+              if not ok: raise SystemExit(msg)
+
+          def kmi(tree):
+              xml=(root/'src/kernel_platform'/tree/'android/abi_gki_aarch64.xml').read_text().split('</abi-corpus>',1)[0]
+              check("path='vmlinux'" in xml,'wrong XML corpus')
+              ref={s:int(v,16) for s,v in re.findall(r"<elf-symbol name='([^']+)'[^>]+crc='(0x[0-9a-fA-F]+)'",xml)}
+              check(len(ref)==8432,'unexpected symbol baseline')
+              return ref
+
+          def audit():
+              image=(stage/'Image').read_bytes()
+              check(len(image)>12*1024**2 and image[56:60]==b'ARM\x64','not a full arm64 Image')
+              length,flags=struct.unpack_from('<QQ',image,16)
+              check(length>=len(image) and (flags&7)==2,'unexpected arm64 size or page flags')
+              release=(out/'include/config/kernel.release').read_text().strip()
+              check(release.startswith('5.15.180-android13-8-o-') and b'Linux version '+release.encode()+b' ' in image,'wrong release')
+              begin=image.index(b'IKCFG_ST\x1f\x8b\x08')+8
+              data=zlib.decompressobj(31)
+              cfg=data.decompress(image[begin:])
+              check(data.eof and data.unused_data.startswith(b'IKCFG_ED') and cfg==(out/'.config').read_bytes(),'IKCONFIG differs')
+              lines=set(cfg.decode().splitlines())
+              for key in 'ARM64 ARM64_4K_PAGES IKCONFIG ANDROID_KABI_RESERVE SYSVIPC POSIX_MQUEUE PID_NS IPC_NS UTS_NS NAMESPACES DEVTMPFS SECCOMP SECCOMP_FILTER CGROUPS NET_NS VETH BRIDGE NETFILTER_XT_MATCH_ADDRTYPE IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN MODVERSIONS MODULE_SIG MODULE_SIG_PROTECT CFI_CLANG LTO_CLANG_FULL'.split():
+                  check('CONFIG_'+key+'=y' in lines, 'missing '+key)
+              for key in ['CGROUP_PIDS','CFS_BANDWIDTH','DEVTMPFS_MOUNT','USER_NS']:
+                  check('# CONFIG_'+key+' is not set' in lines, 'unexpected '+key)
+              reference=kmi('common')
+              check(reference==kmi('msm-kernel'),'OEM KMI baselines differ')
+              current={}
+              for line in (out/'vmlinux.symvers').read_text().splitlines():
+                  crc,symbol,module,*_=line.split()
+                  if module=='vmlinux':current[symbol]=int(crc,16)
+              missing=sorted(reference.keys()-current.keys())
+              changed=sorted(k for k in reference.keys()&current.keys() if current[k]!=reference[k])
+              print('Reference:',len(reference),'built:',len(current),'missing:',len(missing),missing[:50],'changed:',len(changed),changed[:50])
+              check(not changed and not missing,'KMI validation failed: no flashable artifact will be published')
+              sha=hashlib.sha256(image).hexdigest()
+              (stage/'payload.sha256').write_text(sha+'  Image\n')
+              print(release, len(image),'bytes; Image SHA256:',sha)
+
+          def package():
+              files={'Image','LICENSE','anykernel.sh','payload.sha256','tools/busybox','tools/magiskboot',
+                     'tools/ak3-core.sh','tools/check-repack.sh','META-INF/com/google/android/update-binary',
+                     'META-INF/com/google/android/updater-script'}
+              check({p.relative_to(stage).as_posix() for p in stage.rglob('*') if p.is_file()}==files,'wrong ZIP inputs')
+              dist.mkdir(exist_ok=True)
+              dest=dist/name
+              with zipfile.ZipFile(dest,'x',compression=zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+                  for p in sorted(files):z.write(stage/p,p)
+              with zipfile.ZipFile(dest) as z:
+                  check(set(z.namelist())==files and z.testzip() is None, 'bad archive')
+                  for p in files:check(z.read(p)==(stage/p).read_bytes(),'archive mismatch: '+p)
+                  for p in ('tools/busybox','tools/magiskboot','META-INF/com/google/android/update-binary'):
+                      check((z.getinfo(p).external_attr>>16)&0o111,'not executable: '+p)
+              print(hashlib.sha256(dest.read_bytes()).hexdigest(),name)
+
+          if __name__=='__main__':
+              audit()
+              if sys.argv[1:]==['pack']:package()
+          PY
+          python3 audit.py
+      - name: Prepare AnyKernel3 and verified arm64-tools for ReKernelFlasher
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          fetch() {
+            curl --proto '=https' -fsSL --retry 2 --retry-all-errors --connect-timeout 10 --max-time 25 \
+              "https://raw.githubusercontent.com/osm0sis/AnyKernel3/$1/$2" -o "stage/$3"
+          }
+          ak=41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+          arm=cc7d2cee9b1b4298f6ab8666eb4486dea342748c
+          for f in LICENSE META-INF/com/google/android/update-binary META-INF/com/google/android/updater-script tools/ak3-core.sh; do
+            fetch "$ak" "$f" "$f"
+          done
+          for f in busybox magiskboot; do fetch "$arm" "$f" "tools/$f"; done
+          sha256sum -c - <<'HASHES'
+          df6f65da47d459fdf2a2ef0eadb34f37d838befc91352b64a84f35507bea95cd  stage/LICENSE
+          cf3ebe7183d5e3f25e9215cde7ef9dd956e836232a70f2a671891ab4889c7e7d  stage/META-INF/com/google/android/update-binary
+          32973f7f95a7ca60e4be7b740f05d5faa394c7a9cddea23fd3cf636cabb43711  stage/META-INF/com/google/android/updater-script
+          0544478d92865e2f16aab00676de475af8bbbb0abecea738716f4aea3f484c9b  stage/tools/ak3-core.sh
+          c629fce4b0dd3ba9775f851d0941e74582115f423258d3a79800f2bd11d30f5c  stage/tools/busybox
+          97e9ec75731103d31c9e1effca7a50c6444309ce8f78c2ec27e9fe721da4bb54  stage/tools/magiskboot
+          HASHES
+          cat > stage/anykernel.sh <<'INSTALL'
+          ### AnyKernel3 - RMX3823 only. See LICENSE for the upstream notices.
+          properties() { '
+          kernel.string=realme GT5 240W RMX3823 | Android 16 | OKI 5.15.180 | Droidspaces
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=RMX3823
+          device.name2=RE5C33
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          # ReKernelFlasher reads lowercase block for the preview, AK3 uses BLOCK.
+          block=boot;
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          SLOT_SELECT=active;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=0;
+          NO_VBMETA_PARTITION_PATCH=1;
+          NO_MAGISK_CHECK=1;
+          boot_attributes() { :; }
+          . tools/ak3-core.sh || exit 1
+
+          # Product codenames differ across Oplus builds. Check the exact model here
+          # instead of relying on the generic, codename-only AK3 preflight.
+          model=$(getprop ro.product.model)
+          case "$model" in
+            RMX3823) ;;
+            RMX*) abort "Wrong model: $model. Only RMX3823 is supported." ;;
+            *) [ "$(getprop ro.product.vendor.model)" = RMX3823 ] || abort 'Cannot verify RMX3823.' ;;
+          esac
+          [ "$(getprop ro.board.platform)" = kalama ] || abort 'Expected SM8550 / kalama.'
+          [ "$(getprop ro.build.version.release)" = 16 ] || abort 'Requires Android 16.'
+          [ "$(uname -m)" = aarch64 ] || abort 'Requires ARM64.'
+          case "$(uname -r)" in 5.15.180-android13-8-o-*) ;; *) abort 'Wrong live kernel: expected 5.15.180-android13-8-o-*.' ;; esac
+          case "$(getprop ro.boot.flash.locked):$(getprop ro.boot.vbmeta.device_state)" in
+            0:unlocked|0:|:unlocked) ;; *) abort 'Cannot confirm unlocked bootloader.' ;;
+          esac
+          case "$SLOT:$BLOCK" in _a:/dev/block/*/by-name/boot_a|_b:/dev/block/*/by-name/boot_b|_a:/dev/block/by-name/boot_a|_b:/dev/block/by-name/boot_b) ;;
+            *) abort 'Unexpected boot partition or slot.' ;;
+          esac
+          real_slot=$(sed -n 's/^androidboot\.slot_suffix[[:space:]]*=[[:space:]]*"*\(_[ab]\)"*$/\1/p' /proc/bootconfig 2>/dev/null)
+          [ -z "$real_slot" ] || [ "$real_slot" = "$SLOT" ] || abort 'Use the active slot only.'
+          [ -b "$BLOCK" ] || abort 'Not a block device.'
+          bytes=$(blockdev --getsize64 "$BLOCK") || abort 'Cannot measure boot partition.'
+          case "$bytes" in ''|*[!0-9]*) abort 'Invalid partition size.' ;; esac
+          [ "$bytes" -ge 33554432 ] && [ "$bytes" -le 536870912 ] || abort 'Unexpected boot partition size.'
+          sha256sum -c payload.sha256 || abort 'Payload verification failed.'
+          ui_print 'RMX3823: replacing only the kernel in the selected boot image.'
+          split_boot
+          [ "$(wc -c < "$BOOTIMG")" -eq "$bytes" ] || abort 'Short boot read.'
+          . tools/check-repack.sh
+          verify_repack || abort 'Original boot or dry-run repack is incompatible; nothing written.'
+          cmp -s -n "$bytes" "$BOOTIMG" "$BLOCK" || abort 'Boot changed during preflight.'
+          ui_print "Verified boot v4. Writing $BLOCK ..."
+          # Do not erase the partition first. Only write a verified, size-matched image.
+          dd if="$AKHOME/boot-new.img" of="$BLOCK" bs=1048576 conv=notrunc,fsync || abort 'Boot write failed. Restore backup before reboot.'
+          cmp -s -n "$bytes" "$AKHOME/boot-new.img" "$BLOCK" || abort 'Readback failed. Restore backup before reboot.'
+          ui_print 'Boot readback verified. No other partitions changed.'
+          INSTALL
+          cat > stage/tools/check-repack.sh <<'REPACK'
+          # File-only preflight shared by the installer and the offline test.
+          verify_repack() (
+            set -e
+            cd "$SPLITIMG" || exit 1
+            grep -Eq '^HEADER_VER[[:space:]]+\[4\]' infotmp || exit 1
+            grep -Eq '^PAGESIZE[[:space:]]+\[4096\]' infotmp || exit 1
+            [ -s kernel ] && [ -f header ] || exit 1
+            strings kernel | grep -Eq 'Linux version 5\.15\.180-android13-8-o-' || exit 1
+            oldfmt=$(grep '^KERNEL_FMT' infotmp) || exit 1
+            cp -f "$AKHOME/Image" kernel || exit 1
+            export PATCHVBMETAFLAG=false
+            magiskboot repack "$BOOTIMG" "$AKHOME/boot-new.img" || exit 1
+            new=$AKHOME/boot-new.img
+            size=$(wc -c < "$new") || exit 1
+            [ "$size" -gt 4096 ] && [ "$size" -le "$bytes" ] || exit 1
+            if [ "$size" -lt "$bytes" ]; then
+              # Never move or discard the original signed-image footer by padding.
+              footer=$(tail -c 64 "$BOOTIMG" | head -c 4 | od -An -tx1 | tr -d ' \n')
+              [ "$footer" != 41564266 ] || exit 1
+              truncate -s "$bytes" "$new" || exit 1
+            fi
+            [ "$(wc -c < "$new")" -eq "$bytes" ] || exit 1
+            mkdir "$AKHOME/recheck" || exit 1
+            cd "$AKHOME/recheck" || exit 1
+            magiskboot unpack -h "$new" > details 2>&1 || exit 1
+            grep -Eq '^HEADER_VER[[:space:]]+\[4\]' details || exit 1
+            [ "$(grep '^KERNEL_FMT' details)" = "$oldfmt" ] || exit 1
+            cmp -s kernel "$AKHOME/Image" || exit 1
+            for item in header ramdisk.cpio kernel_dtb dtb extra second recovery_dtbo; do
+              if [ -e "$item" ] || [ -e "$SPLITIMG/$item" ]; then
+                cmp -s "$item" "$SPLITIMG/$item" || exit 1
+              fi
+            done
+            exit 0
+          )
+          REPACK
+          chmod 755 stage/tools/* stage/anykernel.sh stage/META-INF/com/google/android/update-binary
+      - name: Verify boot v4 repacking using actual Image, then package and inspect ZIP
+        run: |
+          set -euo pipefail
+          cat > roundtrip.py <<'PY'
+          """Exercise only the file-level repacker. Never execute the installer or access a block device."""
+          import gzip, os, platform, shutil, struct, subprocess, sys, tempfile
+          from pathlib import Path
+
+          kit = Path(sys.argv[1]).resolve()
+          emu = [] if platform.machine() == 'aarch64' else ['qemu-aarch64']
+          mb = emu + [str(kit/'tools/magiskboot')]
+          bb = emu + [str(kit/'tools/busybox')]
+          for script in ('anykernel.sh', 'tools/check-repack.sh', 'tools/ak3-core.sh',
+                         'META-INF/com/google/android/update-binary'):
+              subprocess.run(bb + ['ash','-n',str(kit/script)],check=True)
+
+          def case(fmt, wrong=False):
+              with tempfile.TemporaryDirectory() as d:
+                  root = Path(d)
+                  split = root/'split_img'
+                  split.mkdir()
+                  (root/'Image').symlink_to(kit/'Image')
+                  old = bytearray(2**20)
+                  old[56:60] = b'ARM\x64'
+                  struct.pack_into('<QQ',old,16,len(old),10)
+                  banner = b'Linux version ' + (b'6.1.0-wrong' if wrong else b'5.15.180-android13-8-o-orig') + b' (mock) #1\0'
+                  old[4096:4096+len(banner)] = banner
+                  (root/'old').write_bytes(old)
+                  if fmt != 'raw':
+                      subprocess.run(mb+['compress='+fmt,'old','compressed'],cwd=root,check=True)
+                      old=(root/'compressed').read_bytes()
+                  rd = gzip.compress(b'070701'+bytes(1024)) if fmt=='gzip' else b''
+                  header=bytearray(4096)
+                  struct.pack_into('<8sIIII4II',header,0,b'ANDROID!',len(old),len(rd),0,1584,0,0,0,0,4)
+                  header[44:54]=b'boot_test\0'
+                  size=96*1024*1024
+                  with (root/'boot.img').open('xb') as f:
+                      f.write(header); f.write(old); f.write(bytes(-len(old)%4096)); f.write(rd); f.truncate(size)
+                  with (split/'infotmp').open('xb') as log:
+                      subprocess.run(mb+['unpack','-h','../boot.img'],cwd=split,stdout=log,stderr=subprocess.STDOUT,check=True)
+                  env=dict(os.environ,AKHOME=d,SPLITIMG=str(split),BOOTIMG=str(root/'boot.img'),bytes=str(size),MB=mb[-1])
+                  shim='magiskboot() { '+('qemu-aarch64 ' if emu else '')+'"$MB" "$@"; }; '
+                  cmd=shim+'. "$1"; verify_repack'
+                  r=subprocess.run(bb+['ash','-c',cmd,'offline',str(kit/'tools/check-repack.sh')],cwd=root,env=env)
+                  if wrong:
+                      if r.returncode == 0 or (root/'boot-new.img').exists(): raise SystemExit('wrong KMI accepted')
+                  else:
+                      r.check_returncode()
+                      if (root/'recheck/kernel').read_bytes()!=(kit/'Image').read_bytes():raise SystemExit('payload changed')
+                  print('PASS:',fmt,'wrong-version rejection' if wrong else 'v4 file-only round trip',flush=True)
+
+          case('raw', True)
+          for compression in ('raw','gzip','lz4_legacy','lz4'):
+              case(compression)
+          PY
+          python3 roundtrip.py stage
+          python3 audit.py pack
+          sha256sum dist/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Salvage non-installable build inputs on post-link failures only
+        if: failure() && hashFiles('stage/Image') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: DEBUG-ONLY-NOT-FLASHABLE
+          path: |
+            stage/Image
+            out/.config
+            out/vmlinux.symvers
+            out/include/config/kernel.release
+          include-hidden-files: true
+          retention-days: 1
+      - name: Upload the AK3 ZIP directly without an outer ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/AnyKernel3_RMX3823_5.15.180_Droidspaces.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
